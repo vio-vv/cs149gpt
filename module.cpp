@@ -5,6 +5,7 @@
 #include <sys/time.h>
 #include <vector>
 #include <immintrin.h>
+#include <omp.h>
 
 // Uncomment for ISPC
 //#include "module_ispc.h"
@@ -81,7 +82,7 @@ torch::Tensor myNaiveAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     at::Tensor OTensor = at::zeros({B, H, N, d}, at::kFloat);
 
     //Format O, Q, K, and V tensors into 4D vectors
-    std::vector<float> O = formatTensor(OTensor);
+    std::vector<float> O = formatTensor(OTensor);   
     std::vector<float> Q = formatTensor(QTensor);
     std::vector<float> K = formatTensor(KTensor);
     std::vector<float> V = formatTensor(VTensor);
@@ -123,7 +124,48 @@ torch::Tensor myNaiveAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     */
     
     // -------- YOUR CODE HERE  -------- //
-    
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            for (int i = 0; i < N; ++i) {
+                for (int j = 0; j < N; ++j) {
+                    float val = .0;
+                    for (int k = 0; k < d; ++k) {
+                        val += fourDimRead(Q, b, h, i, k, H, N, d) * fourDimRead(K, b, h, j, k, H, N, d);
+                    }
+                    twoDimWrite(QK_t, i, j, N, val);
+                }
+            }
+
+            for (int i = 0; i < N; ++i) {
+                float max = .0;
+                for (int j = 0; j < N; ++j) {
+                    max = std::max(max, twoDimRead(QK_t, i, j, N));
+                }
+                float tot = .0;
+                for (int j = 0; j < N; ++j) {
+                    float tmp = exp(twoDimRead(QK_t, i, j, N) - max);
+                    tot += tmp;
+                    twoDimWrite(QK_t, i, j, N, tmp);                     
+                }
+                for (int j = 0; j < N; ++j) {
+                    float val = twoDimRead(QK_t, i, j, N) / tot;
+                    twoDimWrite(QK_t, i, j, N, val); 
+                }
+            }
+
+            for (int i = 0; i < N; ++i) {
+                for (int j = 0; j < d; ++j) {
+                    float val = .0;
+                    for (int k = 0; k < N; ++k) {
+                        val += twoDimRead(QK_t, i, k, N) * fourDimRead(V, b, h, k, j, H, N, d);
+                    }
+                    fourDimWrite(O, b, h, i, j, H, N, d, val);
+                }
+            }
+        }
+    }
+
+
     // DO NOT EDIT THIS RETURN STATEMENT //
     // It formats your C++ Vector O back into a Tensor of Shape (B, H, N, d) and returns it //
     return torch::from_blob(O.data(), {B, H, N, d}, torch::TensorOptions().dtype(torch::kFloat32)).clone();
