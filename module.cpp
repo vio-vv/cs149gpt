@@ -195,7 +195,71 @@ torch::Tensor myUnfusedAttentionBlocked(torch::Tensor QTensor, torch::Tensor KTe
     std::vector<float> QK_t = formatTensor(QK_tTensor);
 
     // -------- YOUR CODE HERE  -------- //
+    const int tile = 32;
 
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            int NLen = (N + tile - 1) / tile;
+            int dLen = (d + tile - 1) / tile;
+
+            for (int i = 0; i < NLen; ++i) {
+                int iIndex = i * tile;
+                for (int j = 0; j < NLen; ++j) {
+                    int jIndex = j * tile;
+                    for (int k = 0; k < dLen; ++k) {
+                        int kIndex = k * tile;
+                        for (int bi = iIndex; bi < std::min(iIndex + tile, N); ++bi) {
+                            for (int bj = jIndex; bj < std::min(jIndex + tile, N); ++bj) {
+                                float val = twoDimRead(QK_t, bi, bj, N);
+                                for (int bk = kIndex; bk < std::min(kIndex + tile, d); ++bk) {
+                                    val += fourDimRead(Q, b, h, bi, bk, H, N, d) * fourDimRead(K, b, h, bj, bk, H, N, d);
+                                }
+                                twoDimWrite(QK_t, bi, bj, N, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+
+            for (int i = 0; i < N; ++i) {
+                float max = .0;
+                for (int j = 0; j < N; ++j) {
+                    max = std::max(max, twoDimRead(QK_t, i, j, N));
+                }
+                float tot = .0;
+                for (int j = 0; j < N; ++j) {
+                    float tmp = exp(twoDimRead(QK_t, i, j, N) - max);
+                    tot += tmp;
+                    twoDimWrite(QK_t, i, j, N, tmp);                     
+                }
+                for (int j = 0; j < N; ++j) {
+                    float val = twoDimRead(QK_t, i, j, N) / tot;
+                    twoDimWrite(QK_t, i, j, N, val); 
+                }
+            }
+
+            for (int i = 0; i < NLen; ++i) {
+                int iIndex = i * tile;
+                for (int j = 0; j < dLen; ++j) {
+                    int jIndex = j * tile;
+                    for (int k = 0; k < NLen; ++k) {
+                        int kIndex = k * tile;
+                        for (int bi = iIndex; bi < std::min(iIndex + tile, N); ++bi) {
+                            for (int bj = jIndex; bj < std::min(jIndex + tile, d); ++bj) {
+                                float val = fourDimRead(O, b, h, bi, bj, H, N, d);
+                                for (int bk = kIndex; bk < std::min(kIndex + tile, N); ++bk) {
+                                    val += twoDimRead(QK_t, bi, bk, N) * fourDimRead(V, b, h, bk, bj, H, N, d);
+                                }
+                                fourDimWrite(O, b, h, bi, bj, H, N, d, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+    }
     // DO NOT EDIT THIS RETURN STATEMENT //
     // It formats your C++ Vector O back into a Tensor of Shape (B, H, N, d) and returns it //
     return torch::from_blob(O.data(), {B, H, N, d}, torch::TensorOptions().dtype(torch::kFloat32)).clone();
@@ -228,20 +292,46 @@ torch::Tensor myFusedAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
 
 
     // -------- YOUR CODE HERE  -------- //
+#pragma omp parallel for collapse(3)
     // We give you a template of the first three loops for your convenience
     //loop over batch
-    for (int b = 0; b < B; b++){
+    for (int b = 0; b < B; b++) {
 
         //loop over heads
-        for (int h = 0; h < H; h++){
-            for (int i = 0; i < N ; i++){
+        for (int h = 0; h < H; h++) {
+            for (int i = 0; i < N; i++) {
 
-		// YRow is moved inside so each OpenMP thread gets a local copy.
+		        // YRow is moved inside so each OpenMP thread gets a local copy.
                 at::Tensor ORowTensor = temp.index({torch::indexing::Slice(omp_get_thread_num(), torch::indexing::None)});      
                 std::vector<float> ORow = formatTensor(ORowTensor);
-		//YOUR CODE HERE
+		        //YOUR CODE HERE
+                for (int j = 0; j < N; ++j) {
+                    for (int k = 0; k < d; ++k) {
+                        ORow[j] += fourDimRead(Q, b, h, i, k, H, N, d) * fourDimRead(K, b, h, j, k, H, N, d); 
+                    }
+                }
+                
+                float mx = .0, tot = .0;
+                for (int j = 0; j < N; ++j) {
+                    mx = std::max(mx, ORow[j]);
+                }
+                for (int j = 0; j < N; ++j) {
+                    ORow[j] = exp(ORow[j] - mx);
+                    tot += ORow[j];
+                }
+                for (int j = 0; j < N; ++j) {
+                    ORow[j] = ORow[j] / tot;
+                }
+
+                for (int j = 0; j < d; ++j) {
+                    float val = .0;
+                    for (int k = 0; k < N; ++k) {
+                        val += ORow[k] * fourDimRead(V, b, h, k, j, H, N, d);
+                    }
+                    fourDimWrite(O, b, h, i, j, H, N, d, val);
+                }
             }
-	}
+	    }
     }
 	    
 	
@@ -291,6 +381,104 @@ torch::Tensor myFlashAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
 
     // -------- YOUR CODE HERE  -------- //
 
+    int Tr = (N + Br - 1) / Br;
+    int Tc = (N + Bc - 1) / Bc;
+
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            for (int idx = 0; idx < N; ++idx) {
+                l[idx] = .0;
+            }
+            for (int j = 0; j < Tc; ++j) {
+                int joffset = Bc * j;
+                int jl = std::min(Bc, N - joffset);
+
+                for (int jIdx = 0; jIdx < jl; ++jIdx) {
+                    int jd = jIdx + joffset;
+                    for (int k = 0; k < d; ++k) {
+                        float val = fourDimRead(K, b, h, jd, k, H, N, d);
+                        twoDimWrite(Kj, jIdx, k, d, val);
+                        val = fourDimRead(V, b, h, jd, k, H, N, d);
+                        twoDimWrite(Vj, jIdx, k, d, val);
+                    }
+                }
+                
+                for (int i = 0; i < Tr; ++i) {
+                    int ioffset = Br * i;
+                    int il = std::min(Br, N - ioffset);
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        int id = iIdx + ioffset;
+
+                        for (int k = 0; k < d; ++k) {
+                            float val = fourDimRead(Q, b, h, id, k, H, N, d);
+                            twoDimWrite(Qi, iIdx, k, d, val);
+                            val = fourDimRead(O, b, h, id, k, H, N, d);
+                            twoDimWrite(Oi, iIdx, k, d, val);
+                        }
+                    }
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
+                            float val = .0;
+                            for (int k = 0; k < d; ++k) {
+                                val += twoDimRead(Qi, iIdx, k, d) * 
+                                       twoDimRead(Kj, jIdx, k, d);
+                            }
+                            twoDimWrite(Sij, iIdx, jIdx, Bc, val);
+                        }
+                    }
+                    
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
+                            float val = exp(twoDimRead(Sij, iIdx, jIdx, Bc));
+                            twoDimWrite(Pij, iIdx, jIdx, Bc, val);
+                        }
+                    }
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        li[iIdx] = l[iIdx + ioffset];
+                        lij[iIdx] = .0;
+                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
+                            lij[iIdx] += twoDimRead(Pij, iIdx, jIdx, Bc);
+                        }
+                        lnew[iIdx] = li[iIdx] + lij[iIdx];
+                    }
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        for (int jIdx = 0; jIdx < d; ++jIdx) {
+                            float val = .0;
+                            for (int k = 0; k < jl; ++k) {
+                                val += twoDimRead(Pij, iIdx, k, Bc) * twoDimRead(Vj, k, jIdx, d);
+                            }
+                            twoDimWrite(PV, iIdx, jIdx, d, val);
+                        }
+                    }
+                    
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        for (int jIdx = 0; jIdx < d; ++jIdx) {
+                            float val = (twoDimRead(PV, iIdx, jIdx, d) + li[iIdx] * twoDimRead(Oi, iIdx, jIdx, d)) / lnew[iIdx];
+                            twoDimWrite(Oi, iIdx, jIdx, d, val);
+                        }
+                    }
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        int id = iIdx + ioffset;
+                        for (int jIdx = 0; jIdx < d; ++jIdx) {
+                            float val = twoDimRead(Oi, iIdx, jIdx, d);
+                            fourDimWrite(O, b, h, id, jIdx, H, N, d, val);
+                        }
+                    }
+
+                    for (int iIdx = 0; iIdx < il; ++iIdx) {
+                        int id = iIdx + ioffset;
+                        l[id] = lnew[iIdx];
+                    } 
+                }
+            }
+        }
+    }
+    
     // DO NOT EDIT THIS RETURN STATEMENT //
     // It formats your C++ Vector O back into a Tensor of Shape (B, H, N, d) and returns it //
     return torch::from_blob(O.data(), {B, H, N, d}, torch::TensorOptions().dtype(torch::kFloat32)).clone();
