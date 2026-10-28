@@ -7,9 +7,9 @@
 #include <immintrin.h>
 #include <omp.h>
 
-// Uncomment for ISPC
-//#include "module_ispc.h"
-//using namespace ispc;
+// ISPC (enabled for the vectorized extra credit)
+#include "module_ispc.h"
+using namespace ispc;
 
 // ------------------------------------ //
 // 	WARM-UP: ACCESSING TENSORS      //
@@ -124,44 +124,18 @@ torch::Tensor myNaiveAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     */
     
     // -------- YOUR CODE HERE  -------- //
+    // Each (b, h) slice is a contiguous N x d block of Q/K/V/O.
+    // QK_t is a single N x N scratch buffer reused for every slice.
     for (int b = 0; b < B; ++b) {
         for (int h = 0; h < H; ++h) {
-            for (int i = 0; i < N; ++i) {
-                for (int j = 0; j < N; ++j) {
-                    float val = .0;
-                    for (int k = 0; k < d; ++k) {
-                        val += fourDimRead(Q, b, h, i, k, H, N, d) * fourDimRead(K, b, h, j, k, H, N, d);
-                    }
-                    twoDimWrite(QK_t, i, j, N, val);
-                }
-            }
+            float* Qptr = Q.data() + ((size_t)b * H + h) * N * d;
+            float* Kptr = K.data() + ((size_t)b * H + h) * N * d;
+            float* Vptr = V.data() + ((size_t)b * H + h) * N * d;
+            float* Optr = O.data() + ((size_t)b * H + h) * N * d;
 
-            for (int i = 0; i < N; ++i) {
-                float max = .0;
-                for (int j = 0; j < N; ++j) {
-                    max = std::max(max, twoDimRead(QK_t, i, j, N));
-                }
-                float tot = .0;
-                for (int j = 0; j < N; ++j) {
-                    float tmp = exp(twoDimRead(QK_t, i, j, N) - max);
-                    tot += tmp;
-                    twoDimWrite(QK_t, i, j, N, tmp);                     
-                }
-                for (int j = 0; j < N; ++j) {
-                    float val = twoDimRead(QK_t, i, j, N) / tot;
-                    twoDimWrite(QK_t, i, j, N, val); 
-                }
-            }
-
-            for (int i = 0; i < N; ++i) {
-                for (int j = 0; j < d; ++j) {
-                    float val = .0;
-                    for (int k = 0; k < N; ++k) {
-                        val += twoDimRead(QK_t, i, k, N) * fourDimRead(V, b, h, k, j, H, N, d);
-                    }
-                    fourDimWrite(O, b, h, i, j, H, N, d, val);
-                }
-            }
+            ispc::matmul_tn(Qptr, Kptr, QK_t.data(), N, N, d);
+            ispc::softmax_rows(QK_t.data(), N, N);
+            ispc::matmul_nn(QK_t.data(), Vptr, Optr, N, d, N);
         }
     }
 
@@ -202,62 +176,14 @@ torch::Tensor myUnfusedAttentionBlocked(torch::Tensor QTensor, torch::Tensor KTe
             int NLen = (N + tile - 1) / tile;
             int dLen = (d + tile - 1) / tile;
 
-            for (int i = 0; i < NLen; ++i) {
-                int iIndex = i * tile;
-                for (int j = 0; j < NLen; ++j) {
-                    int jIndex = j * tile;
-                    for (int k = 0; k < dLen; ++k) {
-                        int kIndex = k * tile;
-                        for (int bi = iIndex; bi < std::min(iIndex + tile, N); ++bi) {
-                            for (int bj = jIndex; bj < std::min(jIndex + tile, N); ++bj) {
-                                float val = twoDimRead(QK_t, bi, bj, N);
-                                for (int bk = kIndex; bk < std::min(kIndex + tile, d); ++bk) {
-                                    val += fourDimRead(Q, b, h, bi, bk, H, N, d) * fourDimRead(K, b, h, bj, bk, H, N, d);
-                                }
-                                twoDimWrite(QK_t, bi, bj, N, val);
-                            }
-                        }
-                    }
-                }
-            }
+            float* Qptr = Q.data() + ((size_t)b * H + h) * N * d;
+            float* Kptr = K.data() + ((size_t)b * H + h) * N * d;
+            float* Vptr = V.data() + ((size_t)b * H + h) * N * d;
+            float* Optr = O.data() + ((size_t)b * H + h) * N * d;
 
-
-            for (int i = 0; i < N; ++i) {
-                float max = .0;
-                for (int j = 0; j < N; ++j) {
-                    max = std::max(max, twoDimRead(QK_t, i, j, N));
-                }
-                float tot = .0;
-                for (int j = 0; j < N; ++j) {
-                    float tmp = exp(twoDimRead(QK_t, i, j, N) - max);
-                    tot += tmp;
-                    twoDimWrite(QK_t, i, j, N, tmp);                     
-                }
-                for (int j = 0; j < N; ++j) {
-                    float val = twoDimRead(QK_t, i, j, N) / tot;
-                    twoDimWrite(QK_t, i, j, N, val); 
-                }
-            }
-
-            for (int i = 0; i < NLen; ++i) {
-                int iIndex = i * tile;
-                for (int j = 0; j < dLen; ++j) {
-                    int jIndex = j * tile;
-                    for (int k = 0; k < NLen; ++k) {
-                        int kIndex = k * tile;
-                        for (int bi = iIndex; bi < std::min(iIndex + tile, N); ++bi) {
-                            for (int bj = jIndex; bj < std::min(jIndex + tile, d); ++bj) {
-                                float val = fourDimRead(O, b, h, bi, bj, H, N, d);
-                                for (int bk = kIndex; bk < std::min(kIndex + tile, N); ++bk) {
-                                    val += twoDimRead(QK_t, bi, bk, N) * fourDimRead(V, b, h, bk, bj, H, N, d);
-                                }
-                                fourDimWrite(O, b, h, bi, bj, H, N, d, val);
-                            }
-                        }
-                    }
-                }
-            }
-
+            ispc::blocked_matmul_tn(Qptr, Kptr, QK_t.data(), N, N, d, tile, NLen, NLen, dLen);
+            ispc::softmax_rows(QK_t.data(), N, N);
+            ispc::blocked_matmul_nn(QK_t.data(), Vptr, Optr, N, d, N, tile, NLen, dLen, NLen);
         }
     }
     // DO NOT EDIT THIS RETURN STATEMENT //
@@ -276,63 +202,72 @@ torch::Tensor myFusedAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     // Q, K, V are passed in with Shape: (B, H, N, d)
 
     //Make O Tensor with Shape (B, H, N, d)
-    //and O Row Tensor with Shape (N)
     at::Tensor OTensor = at::zeros({B, H, N, d}, at::kFloat);
-    at::Tensor ORowTensor = at::zeros({N}, at::kFloat);
 
     //Format Y, Q, K, and V tensors into 4D vectors
     std::vector<float> O = formatTensor(OTensor);
     std::vector<float> Q = formatTensor(QTensor);
     std::vector<float> K = formatTensor(KTensor);
     std::vector<float> V = formatTensor(VTensor);
-    
-    //Format ORow Tensor into a 1D vector
-    // You can simply access this as ORow[i]
-    std::vector<float> ORow = formatTensor(ORowTensor);
-
 
     // -------- YOUR CODE HERE  -------- //
-#pragma omp parallel for collapse(3)
-    // We give you a template of the first three loops for your convenience
+    //
+    // The fused kernel computes ONE row of attention per call:
+    //
+    //   Orow = softmax(Q_i @ K^T) @ V        (only one N-wide scratch row)
+    //
+    // so the N x N score matrix is never materialised (O(N) footprint).
+    // The kernel lives in module.ispc (ispc::fused_attn_row) and every
+    // step runs programCount-wide:
+    //   * Q_i @ K^T -> the N columns are processed in 64-column blocks;
+    //                  8 vector accumulators stay in registers while k
+    //                  sweeps d, so each K^T row is streamed once and
+    //                  contiguously (no gathers).
+    //   * softmax   -> max / exp / row-sum / scaling, all vector-wide.
+    //   * P @ V     -> SIMD lanes cover the d output features and 8
+    //                  probabilities are accumulated at once.
+    // K is pre-transposed per (b, h) into a d x N buffer so the K^T rows
+    // are contiguous along the sequence direction.
+    // Parallelism: one (b, h, i) row per OpenMP iteration, each thread
+    // owns its own scratch row -> no race condition.
+    const int BH = B * H;
+    std::vector<float> KT((size_t)BH * d * N);
+
+#pragma omp parallel for schedule(static)
+    for (int bh = 0; bh < BH; ++bh) {
+        ispc::transpose_block(K.data() + (size_t)bh * N * d,
+                              KT.data() + (size_t)bh * d * N,
+                              N, d, N);
+    }
+
+    // One N-wide scratch row per thread.  (The `temp` tensor handed in by
+    // the harness only has NUM_THREADS rows, which can be fewer than
+    // omp_get_max_threads(), so allocate our own.)
+    const int nthreads = omp_get_max_threads();
+    std::vector<float> Srow((size_t)nthreads * N);
+
+#pragma omp parallel for collapse(3) schedule(static)
     //loop over batch
     for (int b = 0; b < B; b++) {
 
         //loop over heads
         for (int h = 0; h < H; h++) {
+
+            //loop over sequence length
             for (int i = 0; i < N; i++) {
+                const size_t off = (size_t)b * H + h;    // start of this (b, h) slice
+                const size_t idx = off * N * d + (size_t)i * d;
 
-		        // YRow is moved inside so each OpenMP thread gets a local copy.
-                at::Tensor ORowTensor = temp.index({torch::indexing::Slice(omp_get_thread_num(), torch::indexing::None)});      
-                std::vector<float> ORow = formatTensor(ORowTensor);
-		        //YOUR CODE HERE
-                for (int j = 0; j < N; ++j) {
-                    for (int k = 0; k < d; ++k) {
-                        ORow[j] += fourDimRead(Q, b, h, i, k, H, N, d) * fourDimRead(K, b, h, j, k, H, N, d); 
-                    }
-                }
-                
-                float mx = .0, tot = .0;
-                for (int j = 0; j < N; ++j) {
-                    mx = std::max(mx, ORow[j]);
-                }
-                for (int j = 0; j < N; ++j) {
-                    ORow[j] = exp(ORow[j] - mx);
-                    tot += ORow[j];
-                }
-                for (int j = 0; j < N; ++j) {
-                    ORow[j] = ORow[j] / tot;
-                }
-
-                for (int j = 0; j < d; ++j) {
-                    float val = .0;
-                    for (int k = 0; k < N; ++k) {
-                        val += ORow[k] * fourDimRead(V, b, h, k, j, H, N, d);
-                    }
-                    fourDimWrite(O, b, h, i, j, H, N, d, val);
-                }
+                ispc::fused_attn_row(Q.data() + idx,                        // Q_i
+                                     KT.data() + off * (size_t)d * N,       // K^T
+                                     V.data() + off * (size_t)N * d,        // V
+                                     Srow.data() + (size_t)omp_get_thread_num() * N,
+                                     O.data() + idx,                        // O_i
+                                     N, d);
             }
-	    }
+        }
     }
+
 	    
 	
     // DO NOT EDIT THIS RETURN STATEMENT //
@@ -369,10 +304,6 @@ torch::Tensor myFlashAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     std::vector<float> V = formatTensor(VTensor);
     std::vector<float> Sij = formatTensor(SijTensor);
     std::vector<float> Pij = formatTensor(PijTensor);
-    std::vector<float> Kj = formatTensor(KjTensor);
-    std::vector<float> Vj = formatTensor(VjTensor);
-    std::vector<float> Qi = formatTensor(QiTensor);
-    std::vector<float> Oi = formatTensor(OiTensor);
     std::vector<float> l = formatTensor(LTensor);
     std::vector<float> PV = formatTensor(PVTensor);
     std::vector<float> li = formatTensor(LiTensor);
@@ -380,104 +311,77 @@ torch::Tensor myFlashAttention(torch::Tensor QTensor, torch::Tensor KTensor, tor
     std::vector<float> lnew = formatTensor(LnewTensor);
 
     // -------- YOUR CODE HERE  -------- //
+    //
+    // FlashAttention driven exactly as in the pseudocode, but every inner
+    // loop is a SIMD kernel from module.ispc:
+    //
+    //   flash_qk_tn       Sij  = Qi @ Kj^T     (Br x d) @ (Bc x d)^T
+    //   flash_exp_rowsum  Pij  = exp(Sij),  lij = rowsum(Pij)
+    //   flash_pv_nn       PV   = Pij @ Vj      (Br x Bc) @ (Bc x d)
+    //   flash_epilogue    li / lnew update and the accumulative
+    //                     O = (PV + li * O) / lnew rescaling
+    //
+    // The Qi / Kj / Vj tiles do not need to be copied into the scratch
+    // tensors: a Q tile is Br contiguous rows of Q, a V tile is Bc
+    // contiguous rows of V, and a K^T tile is a column range of the
+    // pre-transposed d x N K buffer.  The Br x Bc tiles Sij / Pij and the
+    // Br-wide vectors l / li / lij / lnew are still materialised, so the
+    // memory footprint stays O(N) instead of O(N^2).
+    const int Tr = (N + Br - 1) / Br;
+    const int Tc = (N + Bc - 1) / Bc;
+    const int BH = B * H;
 
-    int Tr = (N + Br - 1) / Br;
-    int Tc = (N + Bc - 1) / Bc;
+    // K^T for every (b, h): d x N, contiguous along the sequence axis.
+    std::vector<float> KT((size_t)BH * d * N);
+    for (int bh = 0; bh < BH; ++bh) {
+        ispc::transpose_block(K.data() + (size_t)bh * N * d,
+                              KT.data() + (size_t)bh * d * N,
+                              N, d, N);
+    }
 
     for (int b = 0; b < B; ++b) {
         for (int h = 0; h < H; ++h) {
+            const size_t off = (size_t)b * H + h;
+            const size_t base = off * N * d;
+            float* Qp  = Q.data() + base;
+            float* Vp  = V.data() + base;
+            float* Op  = O.data() + base;
+            float* KTp = KT.data() + off * (size_t)d * N;
+
             for (int idx = 0; idx < N; ++idx) {
                 l[idx] = .0;
             }
+
             for (int j = 0; j < Tc; ++j) {
-                int joffset = Bc * j;
-                int jl = std::min(Bc, N - joffset);
+                const int joffset = Bc * j;
+                const int jl = std::min(Bc, N - joffset);
 
-                for (int jIdx = 0; jIdx < jl; ++jIdx) {
-                    int jd = jIdx + joffset;
-                    for (int k = 0; k < d; ++k) {
-                        float val = fourDimRead(K, b, h, jd, k, H, N, d);
-                        twoDimWrite(Kj, jIdx, k, d, val);
-                        val = fourDimRead(V, b, h, jd, k, H, N, d);
-                        twoDimWrite(Vj, jIdx, k, d, val);
-                    }
-                }
-                
                 for (int i = 0; i < Tr; ++i) {
-                    int ioffset = Br * i;
-                    int il = std::min(Br, N - ioffset);
+                    const int ioffset = Br * i;
+                    const int il = std::min(Br, N - ioffset);
 
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        int id = iIdx + ioffset;
+                    // line 8:  Sij = Qi @ Kj^T
+                    ispc::flash_qk_tn(Qp + (size_t)ioffset * d,
+                                      KTp + joffset,
+                                      Sij.data(), il, jl, d, N, Bc);
 
-                        for (int k = 0; k < d; ++k) {
-                            float val = fourDimRead(Q, b, h, id, k, H, N, d);
-                            twoDimWrite(Qi, iIdx, k, d, val);
-                            val = fourDimRead(O, b, h, id, k, H, N, d);
-                            twoDimWrite(Oi, iIdx, k, d, val);
-                        }
-                    }
+                    // line 9:  Pij = exp(Sij), lij = rowsum(Pij)
+                    ispc::flash_exp_rowsum(Sij.data(), Pij.data(), lij.data(), il, jl, Bc);
 
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
-                            float val = .0;
-                            for (int k = 0; k < d; ++k) {
-                                val += twoDimRead(Qi, iIdx, k, d) * 
-                                       twoDimRead(Kj, jIdx, k, d);
-                            }
-                            twoDimWrite(Sij, iIdx, jIdx, Bc, val);
-                        }
-                    }
-                    
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
-                            float val = exp(twoDimRead(Sij, iIdx, jIdx, Bc));
-                            twoDimWrite(Pij, iIdx, jIdx, Bc, val);
-                        }
-                    }
+                    // line 10: PV = Pij @ Vj   (Pij has row stride Bc, PV has d)
+                    ispc::flash_pv_nn(Pij.data(), Vp + (size_t)joffset * d,
+                                      PV.data(), il, jl, d, Bc);
 
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        li[iIdx] = l[iIdx + ioffset];
-                        lij[iIdx] = .0;
-                        for (int jIdx = 0; jIdx < jl; ++jIdx) {
-                            lij[iIdx] += twoDimRead(Pij, iIdx, jIdx, Bc);
-                        }
-                        lnew[iIdx] = li[iIdx] + lij[iIdx];
-                    }
-
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        for (int jIdx = 0; jIdx < d; ++jIdx) {
-                            float val = .0;
-                            for (int k = 0; k < jl; ++k) {
-                                val += twoDimRead(Pij, iIdx, k, Bc) * twoDimRead(Vj, k, jIdx, d);
-                            }
-                            twoDimWrite(PV, iIdx, jIdx, d, val);
-                        }
-                    }
-                    
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        for (int jIdx = 0; jIdx < d; ++jIdx) {
-                            float val = (twoDimRead(PV, iIdx, jIdx, d) + li[iIdx] * twoDimRead(Oi, iIdx, jIdx, d)) / lnew[iIdx];
-                            twoDimWrite(Oi, iIdx, jIdx, d, val);
-                        }
-                    }
-
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        int id = iIdx + ioffset;
-                        for (int jIdx = 0; jIdx < d; ++jIdx) {
-                            float val = twoDimRead(Oi, iIdx, jIdx, d);
-                            fourDimWrite(O, b, h, id, jIdx, H, N, d, val);
-                        }
-                    }
-
-                    for (int iIdx = 0; iIdx < il; ++iIdx) {
-                        int id = iIdx + ioffset;
-                        l[id] = lnew[iIdx];
-                    } 
+                    // lines 11-13: li = l, lnew = li + lij,
+                    //              O = (PV + li * O) / lnew, l = lnew
+                    ispc::flash_epilogue(PV.data(), Op + (size_t)ioffset * d, l.data(),
+                                         li.data(), lij.data(), lnew.data(),
+                                         ioffset, il, d);
                 }
             }
         }
     }
+
     
     // DO NOT EDIT THIS RETURN STATEMENT //
     // It formats your C++ Vector O back into a Tensor of Shape (B, H, N, d) and returns it //
